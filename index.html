@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lettore PEC</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<meta name="theme-color" content="#1d5fd1">
+<meta name="claude:search" content="Apre un messaggio di posta certificata in formato .eml, mostra gli allegati ed estrae il PDF contenuto in un file .p7m o in una fattura elettronica XML. Si può leggere e scaricare il PDF. Interfaccia essenziale in italiano.">
+<style>
+  :root{--bg:#f5f6f8;--card:#fff;--ink:#1b2330;--mute:#667085;--line:#dfe3ea;--accent:#1d5fd1;--on:#fff;color-scheme:light}
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#12151b;--card:#1b2029;--ink:#e8ebf1;--mute:#98a2b3;--line:#2d3441;--accent:#7aa7ff;--on:#0c1220;color-scheme:dark}}
+  :root[data-theme="dark"]{--bg:#12151b;--card:#1b2029;--ink:#e8ebf1;--mute:#98a2b3;--line:#2d3441;--accent:#7aa7ff;--on:#0c1220;color-scheme:dark}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,Roboto,sans-serif}
+  main{max-width:820px;margin:0 auto;padding:28px 16px 48px}
+  h1{font-size:1.35rem;margin:0 0 18px}
+  h2{font-size:.9rem;color:var(--mute);margin:24px 0 8px;font-weight:600}
+  [hidden]{display:none!important}
+  button{font:inherit;cursor:pointer;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:10px;padding:10px 16px}
+  button.primary{background:var(--accent);border-color:var(--accent);color:var(--on);font-weight:600}
+  button:focus-visible,.drop:focus-within{outline:3px solid var(--accent);outline-offset:2px}
+</style>
+</head>
+<body>
+<main>
+<h1>Lettore PEC</h1>
+
+<style>
+  .drop{display:block;border:2px dashed var(--line);background:var(--card);border-radius:14px;padding:40px 16px;text-align:center;cursor:pointer}
+  .drop.over{border-color:var(--accent)}
+  .drop strong{display:block;color:var(--accent);font-size:1.1rem}
+  .drop span{color:var(--mute);font-size:.9rem}
+  .drop input{position:absolute;opacity:0;width:1px;height:1px}
+  .drop.small{padding:12px}
+  .drop.small span{display:none}
+  #msg{margin:14px 0 0;color:var(--mute)}
+</style>
+<label class="drop" id="drop">
+  <input type="file" id="file">
+  <strong id="dropTitle">Scegli il file postacert.eml</strong>
+  <span>oppure trascinalo qui · il file resta sul tuo dispositivo</span>
+</label>
+<p id="msg" role="status"></p>
+
+<style>
+  ul{list-style:none;margin:0;padding:0;background:var(--card);border:1px solid var(--line);border-radius:12px}
+  li{display:flex;gap:12px;align-items:center;padding:10px 14px}
+  li+li{border-top:1px solid var(--line)}
+  li b{font-size:.75rem;color:var(--mute);min-width:36px;text-transform:uppercase}
+  li span{overflow-wrap:anywhere}
+  .bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:12px}
+  .bar .name{flex:1 1 200px;font-weight:600;overflow-wrap:anywhere}
+  #pages canvas{display:block;width:100%;height:auto;background:#fff;border:1px solid var(--line);border-radius:6px;margin-bottom:12px}
+</style>
+<section id="attSection" hidden>
+  <h2>Allegati</h2>
+  <ul id="atts"></ul>
+</section>
+<section id="docSection" hidden>
+  <h2 id="docTitle">Documento</h2>
+  <div class="bar" id="choices" hidden></div>
+  <div class="bar">
+    <span class="name" id="docName"></span>
+    <button class="primary" id="download">Scarica PDF</button>
+  </div>
+  <div id="pages"></div>
+</section>
+</main>
+
+<script src="lib/pdf.min.js"></script>
+<script src="lib/pdf.worker.min.js"></script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+
+/* ---------- byte e testo ---------- */
+const toBin = u8 => { let s = ""; for (let i = 0; i < u8.length; i += 32768) s += String.fromCharCode.apply(null, u8.subarray(i, i + 32768)); return s; };
+const toU8 = s => { const a = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) a[i] = s.charCodeAt(i) & 255; return a; };
+const decodeText = (u8, charset) => { try { return new TextDecoder(charset || "utf-8").decode(u8); } catch { return new TextDecoder().decode(u8); } };
+const fromB64 = s => toU8(atob(s.replace(/[^A-Za-z0-9+\/]/g, "")));
+const fromQP = s => toU8(s.replace(/=\r?\n/g, "").replace(/=([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16))));
+
+/* ---------- MIME (.eml) ---------- */
+function splitMessage(bin) {
+  const m = /\r?\n\r?\n/.exec(bin);
+  const head = m ? bin.slice(0, m.index) : bin;
+  const body = m ? bin.slice(m.index + m[0].length) : "";
+  const headers = {};
+  for (const line of head.replace(/\r?\n[ \t]+/g, " ").split(/\r?\n/)) {
+    const i = line.indexOf(":");
+    if (i > 0) headers[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
+  }
+  return { headers, body };
+}
+function param(header, name) {
+  if (!header) return null;
+  // RFC 2231: name*=charset''valore, anche spezzato in name*0*, name*1* ...
+  const parts = [...header.matchAll(new RegExp(";\\s*" + name + "\\*(\\d+)?(\\*)?\\s*=\\s*(\"[^\"]*\"|[^;]*)", "gi"))];
+  if (parts.length) {
+    parts.sort((a, b) => (+a[1] || 0) - (+b[1] || 0));
+    let v = parts.map(p => p[3].trim().replace(/^"|"$/g, "")).join("");
+    const cs = /^([^']*)'[^']*'/.exec(v);
+    if (cs) v = v.slice(cs[0].length);
+    v = v.replace(/%([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+    return decodeText(toU8(v), cs && cs[1]);
+  }
+  const m = new RegExp(";\\s*" + name + "\\s*=\\s*(?:\"([^\"]*)\"|([^;\\s]+))", "i").exec(header);
+  return m ? decodeWords(m[1] ?? m[2]) : null;
+}
+function decodeWords(s) {
+  const raw = decodeText(toU8(s));
+  return raw.replace(/(\?=)\s+(?==\?)/g, "$1").replace(/=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g, (_, cs, enc, txt) =>
+    decodeText(enc.toUpperCase() === "B" ? fromB64(txt) : fromQP(txt.replace(/_/g, " ")), cs.split("*")[0]));
+}
+function readMime(bin, out, depth = 0) {
+  if (depth > 8) return;
+  const { headers, body } = splitMessage(bin);
+  const type = headers["content-type"] || "text/plain";
+  const disp = headers["content-disposition"] || "";
+  const mime = type.split(";")[0].trim().toLowerCase();
+
+  if (mime.startsWith("multipart/")) {
+    const boundary = param(type, "boundary");
+    if (!boundary) return;
+    const esc = boundary.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const chunks = ("\n" + body).split(new RegExp("\\r?\\n--" + esc));
+    for (let i = 1; i < chunks.length; i++) {
+      if (chunks[i].startsWith("--")) break;
+      readMime(chunks[i].replace(/^[ \t]*\r?\n/, ""), out, depth + 1);
+    }
+    return;
+  }
+
+  const enc = (headers["content-transfer-encoding"] || "").toLowerCase();
+  const data = enc === "base64" ? fromB64(body) : enc === "quoted-printable" ? fromQP(body) : toU8(body);
+  const name = param(disp, "filename") || param(type, "name");
+
+  if (mime === "message/rfc822" || /\.eml$/i.test(name || "")) {
+    readMime(toBin(data), out, depth + 1);
+    return;
+  }
+  if (name) out.push({ name, data });
+}
+
+/* ---------- P7M (firma CAdES) ---------- */
+function node(b, pos, depth) {
+  if (depth > 40 || pos + 2 > b.length) throw new Error("p7m non valido");
+  const tag = b[pos++];
+  if ((tag & 31) === 31) throw new Error("p7m non valido");
+  let len = b[pos++], indefinite = false;
+  if (len === 128) indefinite = true;
+  else if (len > 128) { let n = len & 127; len = 0; while (n--) len = len * 256 + b[pos++]; }
+  const n = { tag, kids: null, value: null, end: 0 };
+  if (tag & 32) {
+    n.kids = [];
+    const stop = indefinite ? b.length : pos + len;
+    while (pos < stop) {
+      if (indefinite && b[pos] === 0 && b[pos + 1] === 0) { pos += 2; break; }
+      const k = node(b, pos, depth + 1);
+      n.kids.push(k); pos = k.end;
+    }
+    n.end = pos;
+  } else {
+    if (indefinite || pos + len > b.length) throw new Error("p7m non valido");
+    n.value = b.subarray(pos, pos + len);
+    n.end = pos + len;
+  }
+  return n;
+}
+function octets(n, acc = []) {
+  if (n.kids) n.kids.forEach(k => octets(k, acc)); else acc.push(n.value);
+  return acc;
+}
+function openP7m(data) {
+  let der = data;
+  if (der[0] !== 0x30) { // base64 o PEM
+    const text = toBin(data).replace(/-----[^-]+-----/g, "");
+    der = fromB64(text);
+  }
+  const root = node(der, 0, 0);
+  const signed = root.kids[1].kids[0];            // SignedData
+  const encap = signed.kids[2];                   // contenuto firmato
+  const parts = octets(encap.kids[1].kids[0]);
+  const out = new Uint8Array(parts.reduce((s, p) => s + p.length, 0));
+  let o = 0; for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+
+/* ---------- fattura XML con PDF allegato ---------- */
+async function unzip(z) {
+  const v = new DataView(z.buffer, z.byteOffset, z.byteLength);
+  let end = z.length - 22;
+  while (end >= 0 && v.getUint32(end, true) !== 0x06054b50) end--;
+  if (end < 0) return [];
+  const files = [];
+  let p = v.getUint32(end + 16, true);
+  for (let i = 0; i < v.getUint16(end + 10, true); i++) {
+    const method = v.getUint16(p + 10, true), size = v.getUint32(p + 20, true);
+    const nameLen = v.getUint16(p + 28, true), local = v.getUint32(p + 42, true);
+    const name = decodeText(z.subarray(p + 46, p + 46 + nameLen));
+    const start = local + 30 + v.getUint16(local + 26, true) + v.getUint16(local + 28, true);
+    let data = z.subarray(start, start + size);
+    if (method === 8) data = new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer());
+    if (method === 0 || method === 8) files.push({ name, data });
+    p += 46 + nameLen + v.getUint16(p + 30, true) + v.getUint16(p + 32, true);
+  }
+  return files;
+}
+async function xmlAttachments(data) {
+  const enc = /encoding\s*=\s*["']([^"']+)/i.exec(toBin(data.subarray(0, 200)));
+  const doc = new DOMParser().parseFromString(decodeText(data, enc && enc[1]), "application/xml");
+  const out = [];
+  for (const a of doc.getElementsByTagNameNS("*", "Allegati")) {
+    const get = tag => a.getElementsByTagNameNS("*", tag)[0]?.textContent.trim() || "";
+    if (!get("Attachment")) continue;
+    const bytes = fromB64(get("Attachment"));
+    if (/zip/i.test(get("AlgoritmoCompressione"))) out.push(...await unzip(bytes));
+    else out.push({ name: get("NomeAttachment") || "allegato.pdf", data: bytes });
+  }
+  return out;
+}
+
+/* ---------- ricerca dei PDF ---------- */
+const isPdf = d => toBin(d.subarray(0, 1024)).includes("%PDF-");
+const isXml = d => /^(\xEF\xBB\xBF)?\s*<[?A-Za-z]/.test(toBin(d.subarray(0, 100)));
+async function findPdfs(file, found, problems, depth = 0) {
+  if (depth > 5) return;
+  const { name, data } = file;
+  try {
+    if (/\.p7s$/i.test(name)) return;
+    if (/\.p7m$/i.test(name)) {
+      await findPdfs({ name: name.replace(/\.p7m$/i, ""), data: openP7m(data) }, found, problems, depth + 1);
+    } else if (isPdf(data)) {
+      found.push({ name: /\.pdf$/i.test(name) ? name : name + ".pdf", data });
+    } else if (isXml(data)) {
+      for (const f of await xmlAttachments(data)) await findPdfs(f, found, problems, depth + 1);
+    }
+  } catch (e) {
+    console.warn(name, e);
+    problems.push(name);
+  }
+}
+
+/* ---------- interfaccia ---------- */
+let current = null, run = 0, saver = null;
+if (window.claude?.use) window.claude.use("downloads").then(d => saver = d).catch(() => {});
+
+async function show(pdf) {
+  const mine = ++run;
+  current = pdf;
+  $("docName").textContent = pdf.name;
+  $("pages").textContent = "";
+  $("msg").textContent = "";
+  for (const b of $("choices").children) b.classList.toggle("primary", b.textContent === pdf.name);
+  try {
+    // copia: pdf.js trasferisce il buffer
+    const doc = await pdfjsLib.getDocument({ data: pdf.data.slice(), isEvalSupported: false }).promise;
+    for (let n = 1; n <= doc.numPages && mine === run; n++) {
+      const page = await doc.getPage(n);
+      const width = $("pages").clientWidth * Math.min(window.devicePixelRatio || 1, 2);
+      const viewport = page.getViewport({ scale: width / page.getViewport({ scale: 1 }).width });
+      const canvas = document.createElement("canvas");
+      canvas.width = viewport.width; canvas.height = viewport.height;
+      canvas.setAttribute("aria-label", "Pagina " + n);
+      if (mine !== run) return;
+      $("pages").appendChild(canvas);
+      await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
+    }
+  } catch (e) {
+    console.warn(e);
+    if (mine === run) $("msg").textContent = "Non riesco a mostrare l'anteprima. Prova a scaricare il PDF.";
+  }
+}
+
+async function load(file) {
+  run++;
+  $("attSection").hidden = $("docSection").hidden = true;
+  $("msg").textContent = "Lettura in corso…";
+  const atts = [];
+  try {
+    readMime(toBin(new Uint8Array(await file.arrayBuffer())), atts);
+  } catch (e) { console.warn(e); }
+  // la firma della busta e i dati di certificazione della PEC non servono
+  const list = atts.filter(a => !/^(smime\.p7s|daticert\.xml)$/i.test(a.name));
+  if (!list.length) {
+    $("msg").textContent = "Non trovo allegati. Controlla di aver scelto il file .eml della PEC.";
+    return;
+  }
+  $("atts").textContent = "";
+  for (const a of list) {
+    const li = document.createElement("li"), b = document.createElement("b"), s = document.createElement("span");
+    b.textContent = a.name.split(".").pop().slice(0, 4);
+    s.textContent = a.name;
+    li.append(b, s);
+    $("atts").appendChild(li);
+  }
+  $("attSection").hidden = false;
+  $("drop").classList.add("small");
+  $("dropTitle").textContent = "Apri un'altra PEC";
+
+  const pdfs = [], problems = [];
+  for (const a of list) await findPdfs(a, pdfs, problems);
+  if (!pdfs.length) {
+    $("msg").textContent = problems.length
+      ? "Non riesco ad aprire: " + problems.join(", ")
+      : "In questi allegati non c'è un PDF.";
+    return;
+  }
+  $("docTitle").textContent = pdfs.length > 1 ? "Documenti PDF" : "Documento PDF";
+  $("choices").textContent = "";
+  $("choices").hidden = pdfs.length < 2;
+  if (pdfs.length > 1) for (const p of pdfs) {
+    const b = document.createElement("button");
+    b.textContent = p.name;
+    b.onclick = () => show(p);
+    $("choices").appendChild(b);
+  }
+  $("docSection").hidden = false;
+  await show(pdfs[0]);
+}
+
+$("download").onclick = async () => {
+  if (!current) return;
+  const name = current.name.split(/[\\\/]/).pop();
+  const blob = new Blob([current.data], { type: "application/pdf" });
+  try {
+    if (saver) { await saver.save({ filename: name, data: blob }); return; }
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  } catch (e) {
+    console.warn(e);
+    $("msg").textContent = "Download non riuscito o annullato.";
+  }
+};
+$("file").onchange = e => { if (e.target.files[0]) load(e.target.files[0]); e.target.value = ""; };
+for (const ev of ["dragover", "dragleave", "drop"]) document.addEventListener(ev, e => {
+  e.preventDefault();
+  $("drop").classList.toggle("over", ev === "dragover");
+  if (ev === "drop" && e.dataTransfer.files[0]) load(e.dataTransfer.files[0]);
+});
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
+</script>
+</body>
+</html>
