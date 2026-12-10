@@ -1,0 +1,47 @@
+{
+  "name": "lettore-pec",
+  "productName": "Lettore PEC",
+  "version": "1.0.0",
+  "description": "Apre le PEC (.eml) ed estrae il PDF della fattura",
+  "author": "Lettore PEC",
+  "main": "src/main.js",
+  "devDependencies": {
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "it.lettorepec.app",
+    "files": [
+      "src/**",
+      "package.json"
+    ],
+    "electronLanguages": [
+      "it",
+      "en-US"
+    ],
+    "compression": "maximum",
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "artifactName": "LettorePEC-Setup.exe",
+      "include": "build/installer.nsh",
+      "createDesktopShortcut": "always"
+    }
+  },
+  "private": true,
+  "scripts": {
+    "prepare-lib": "node -e \"require('fs').cpSync('../lib','src/lib',{recursive:true})\"",
+    "dist": "npm run prepare-lib && electron-builder --win --publish never"
+  }
+}
